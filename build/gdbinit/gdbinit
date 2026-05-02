@@ -1,0 +1,2 @@
+source /home/jm/Documents/mobot_web_uart/build/gdbinit/symbols
+source /home/jm/Documents/mobot_web_uart/build/gdbinit/connect
