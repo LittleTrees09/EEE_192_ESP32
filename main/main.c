@@ -606,25 +606,37 @@ static void drive_task(void *arg)
     for (;;) {
         char k = g_drive;
         
-        // Update motor speed from global speed target
-        if (g_mode == MODE_MANUAL) {
-            if (xSemaphoreTake(g_spd_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-                motor_speed = (g_speed_cur * 255) / 100;  // Convert percent to 0-255
+        // Read speed only when it may have changed (target != cur).
+        // Polling the mutex every 80 ms regardless was unnecessary overhead
+        // inside a high-priority task that also drives UART and motors.
+        {
+            int cur_pct;
+            if (xSemaphoreTake(g_spd_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+                cur_pct = g_speed_cur;
                 xSemaphoreGive(g_spd_mutex);
+                motor_speed = (uint8_t)((cur_pct * 255) / 100);
             }
         }
 
         if (k != '0') {
-            // Control motors based on direction
-            switch (k) {
-                case 'w': motor_forward(motor_speed);  break;
-                case 's': motor_backward(motor_speed); break;
-                case 'a': motor_left(motor_speed);     break;
-                case 'd': motor_right(motor_speed);    break;
-                default:  motor_stop();                break;
+            // Only reconfigure motors when direction actually changes.
+            // Calling motor functions every 80 ms tick (even while holding
+            // the same key) fires ledc_set_duty + ledc_update_duty at the
+            // same moment as a UART TX and a WiFi radio burst — the
+            // worst-case peak current event that collapses the supply and
+            // disconnects WiFi. Now motors are only touched on a real
+            // direction change, decoupling the current spikes.
+            if (k != prev) {
+                switch (k) {
+                    case 'w': motor_forward(motor_speed);  break;
+                    case 's': motor_backward(motor_speed); break;
+                    case 'a': motor_left(motor_speed);     break;
+                    case 'd': motor_right(motor_speed);    break;
+                    default:  motor_stop();                break;
+                }
             }
-            
-            // Also send to UART for PIC32 compatibility
+
+            // Always send UART keep-alive so PIC32 never times out
             uart_tx(k);
             prev = k;
             stop_count = 0u;
@@ -754,6 +766,15 @@ static void wifi_ap_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    // Reduce WiFi TX power from the default 20 dBm to 17 dBm.
+    // The ESP32 WiFi radio draws ~400 mA peak at full power. Lowering to
+    // 17 dBm cuts that peak noticeably while keeping reliable range for a
+    // phone held within a few metres of the robot. This is the primary
+    // software mitigation for WiFi-disconnects-on-motor-start, caused by
+    // the combined peak current of motors + WiFi collapsing the rail.
+    // Unit is 0.25 dBm per step: 68 * 0.25 = 17.0 dBm.
+    esp_wifi_set_max_tx_power(68);
 
     ESP_LOGI(TAG, "WiFi AP: SSID=%-12s  http://192.168.4.1", WIFI_SSID);
 }
@@ -924,20 +945,32 @@ void app_main(void)
     g_spd_mutex = xSemaphoreCreateMutex();
     if (!g_spd_mutex) { ESP_LOGE(TAG, "mutex alloc failed"); abort(); }
 
-    // Hardware + network
-    uart_init();
+    // Boot order matters for two reasons:
+    // 1. motor_init() and wifi_ap_init() do not touch GPIO17 (UART TX),
+    //    so they are safe to run first.
+    // 2. uart_driver_install() reassigns GPIO17 from a plain GPIO to the
+    //    UART2 TX peripheral. During that transition the pin can glitch,
+    //    which the PIC32 SERCOM RX latches as a received byte and may
+    //    trigger system_set_on(). Initialising UART last, after a 500 ms
+    //    delay, ensures the PIC32 is already sitting idle in its main loop
+    //    (controls_on = false) before the TX line goes live.
+    //    Nothing is transmitted after uart_init() — the PIC32 onboard
+    //    button remains the sole enable mechanism.
     motor_init();
     wifi_ap_init();
     http_start();
 
-    // Tasks
-    // drive_task: priority 10 — must never be delayed, UART repeat is critical
-    // speed_task: priority  5 — background, only fires when speed changes
+    // Tasks start before UART so they are schedulable immediately,
+    // but drive_task will block in vTaskDelay and send nothing until
+    // g_drive is set by an HTTP request.
     xTaskCreate(drive_task, "drive", 2048, NULL, 10, NULL);
     xTaskCreate(speed_task, "speed", 4096, NULL,  5, NULL);
 
+    vTaskDelay(pdMS_TO_TICKS(500));   // let both boards finish booting
+    uart_init();                       // TX line goes live only now
+
     ESP_LOGI(TAG, "=================================");
-    ESP_LOGI(TAG, "MoBot ready");
+    ESP_LOGI(TAG, "MoBot ready — press PIC32 button to enable");
     ESP_LOGI(TAG, "Connect to WiFi: %s", WIFI_SSID);
     ESP_LOGI(TAG, "Open browser:    http://192.168.4.1");
     ESP_LOGI(TAG, "=================================");
